@@ -280,3 +280,10 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; margin-right: 3p
 ::-webkit-scrollbar-thumb:hover { background-color: rgba(255, 255, 255, .18); }
 
 .field-hint { color: var(--faint); font-size: 12px; }
+
+/* 选择器里的「框选区域」卡片 */
+.src.region-card { grid-column: 1 / -1; max-width: 420px; }
+.region-ill { position: relative; aspect-ratio: 16 / 9; background: #000 repeating-linear-gradient(45deg, #15161a 0 10px, #111215 10px 20px); display: grid; place-items: center; }
+.region-ill i { position: absolute; left: 22%; top: 24%; width: 52%; height: 50%; border: 2px solid var(--rec); box-shadow: 0 0 0 100vmax rgba(0,0,0,.35); }
+.region-ill span { position: relative; font-size: 13px; color: var(--text); background: rgba(12,13,15,.75); padding: 4px 10px; border-radius: 6px; }
+.region-card .src-name span { white-space: normal; }

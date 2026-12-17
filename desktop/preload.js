@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('desktop', {
   chooseDir: () => ipcRenderer.invoke('dir:choose'),
   openDir: () => ipcRenderer.invoke('dir:open'),
   showFile: file => ipcRenderer.invoke('file:show', file),
+  getRegion: () => ipcRenderer.invoke('capture:region'),
   setRecState: (state, elapsedText, extra) => ipcRenderer.send('rec:state', state, elapsedText || '', extra || {}),
   onSourceChosen: handler => ipcRenderer.on('source-chosen', (_e, name, type) => handler(name, type)),
   // 主进程要求选择录制源：handler(sources) 返回 Promise<sourceId|null>

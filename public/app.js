@@ -122,7 +122,8 @@ async function startRecording() {
 
   const h = +ui.quality.value, fps = +ui.fps.value;
   const video = { frameRate: { ideal: fps, max: fps }, cursor: 'always' };
-  if (h) { video.height = { ideal: h, max: h }; video.width = { ideal: Math.round(h * 16 / 9), max: Math.round(h * 16 / 9) }; }
+  // 桌面版先按原始分辨率拿画面（框选区域要原始像素），拿到后再按清晰度缩小
+  if (h && !window.desktop) { video.height = { ideal: h, max: h }; video.width = { ideal: Math.round(h * 16 / 9), max: Math.round(h * 16 / 9) }; }
 
   let display, mic;
   try {
@@ -131,7 +132,7 @@ async function startRecording() {
       systemAudio: ui.sysAudio.checked ? 'include' : 'exclude', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
     });
   } catch (e) {
-    if (e.name !== 'NotAllowedError') toast('无法开始录屏：' + e.message, true);
+    if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') toast('无法开始录屏：' + e.message, true);
     return;
   }
   stopMicPreview();
@@ -139,7 +140,15 @@ async function startRecording() {
     try { mic = await navigator.mediaDevices.getUserMedia(micConstraints()); }
     catch { toast('麦克风不可用，本次只录屏幕声音', true); }
   }
-  const vTrack = display.getVideoTracks()[0];
+  let vTrack = display.getVideoTracks()[0];
+  let cropper = null;
+  const region = window.desktop?.getRegion ? await window.desktop.getRegion().catch(() => null) : null;
+  if (region) {
+    try { cropper = await cropTrack(vTrack, region, fps); vTrack = cropper.track; }
+    catch (e) { console.error(e); toast('区域裁剪失败，本次录整个屏幕', true); }
+  } else if (h && window.desktop) {
+    await vTrack.applyConstraints({ height: { max: h }, width: { max: Math.round(h * 16 / 9) }, frameRate: { ideal: fps, max: fps } }).catch(() => {});
+  }
   const sysTrack = display.getAudioTracks()[0];
   if (ui.sysAudio.checked && !sysTrack) toast('没有拿到系统声音：选择共享时请勾选「共享音频」', true);
 
@@ -162,17 +171,18 @@ async function startRecording() {
   const tracks = [vTrack, ...(sysTrack || mic ? dest.stream.getAudioTracks() : [])];
   const stream = new MediaStream(tracks);
 
-  ui.preview.srcObject = display; ui.preview.play().catch(() => {});
+  ui.preview.srcObject = cropper ? new MediaStream([vTrack]) : display; ui.preview.play().catch(() => {});
   const settings = vTrack.getSettings();
   const pixels = (settings.width || 1920) * (settings.height || 1080);
   const vbps = Math.round(Math.min(24e6, Math.max(3e6, pixels * (settings.frameRate || fps) * 0.12)));
 
+  if (cropper) stops.push(cropper.stop);
   rec = {
     display, mic, ctx, stops, micGainNode, stream, fmt,
     session: null, queue: [], uploading: false, seq: 0, sent: 0, failed: false,
     started: 0, pausedAt: 0, pausedTotal: 0, timerId: 0, ended: false,
   };
-  vTrack.addEventListener('ended', () => stopRecording());
+  display.getVideoTracks()[0].addEventListener('ended', () => stopRecording());
 
   try {
     rec.session = await api('/api/recordings', { method: 'POST', body: JSON.stringify({ title: ui.title.value, ext: fmt.ext, mime: fmt.mime, width: settings.width, height: settings.height }) });
@@ -201,6 +211,55 @@ async function startRecording() {
   setTimeout(() => uploadThumb(rec), 1200);
   ui.pauseBtn.classList.remove('toggled'); ui.micBtn.classList.remove('toggled');
   updateSync();
+}
+
+// ---------- 框选区域：把整屏画面裁成选中的矩形 ----------
+// region 是相对整屏的比例 {fx, fy, fw, fh}。优先用 Chromium 的 breakout box 逐帧裁剪（不经过页面渲染，
+// 窗口最小化也照常工作）；没有这个能力时退回 canvas 方案。
+async function cropTrack(src, region, fps) {
+  const s = src.getSettings();
+  let W = s.width, H = s.height;
+  if (!W || !H) { // 有的驱动首帧前拿不到尺寸，等一下
+    await sleep(300); const t = src.getSettings(); W = t.width || 1920; H = t.height || 1080;
+  }
+  const even = v => Math.max(2, Math.round(v / 2) * 2);
+  const rect = r => {
+    const x = Math.min(even(region.fx * r.w), r.w - 2), y = Math.min(even(region.fy * r.h), r.h - 2);
+    return { x, y, width: Math.min(even(region.fw * r.w), r.w - x - (r.w - x) % 2), height: Math.min(even(region.fh * r.h), r.h - y - (r.h - y) % 2) };
+  };
+  if (window.MediaStreamTrackProcessor && window.MediaStreamTrackGenerator && window.VideoFrame) {
+    const proc = new MediaStreamTrackProcessor({ track: src, maxBufferSize: 2 });
+    const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+    let cw = 0, ch = 0, ctx2 = null, canvas = null;
+    const transform = new TransformStream({
+      transform(frame, ctl) {
+        try {
+          const fw = frame.codedWidth, fh = frame.codedHeight;
+          const vr = rect({ w: frame.displayWidth || fw, h: frame.displayHeight || fh });
+          // 用 OffscreenCanvas 真正裁出像素，避免编码器忽略 visibleRect 时录出整屏
+          if (!canvas || cw !== vr.width || ch !== vr.height) {
+            cw = vr.width; ch = vr.height;
+            canvas = new OffscreenCanvas(cw, ch); ctx2 = canvas.getContext('2d', { alpha: false, desynchronized: true });
+          }
+          ctx2.drawImage(frame, vr.x, vr.y, vr.width, vr.height, 0, 0, cw, ch);
+          ctl.enqueue(new VideoFrame(canvas, { timestamp: frame.timestamp, duration: frame.duration ?? undefined }));
+        } finally { frame.close(); }
+      },
+    });
+    const ac = new AbortController();
+    proc.readable.pipeThrough(transform, { signal: ac.signal }).pipeTo(gen.writable, { signal: ac.signal }).catch(() => {});
+    return { track: gen, stop: () => { ac.abort(); gen.stop(); } };
+  }
+  // 兜底：video → canvas → captureStream
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.srcObject = new MediaStream([src]);
+  await v.play().catch(() => {});
+  const r = rect({ w: v.videoWidth || W, h: v.videoHeight || H });
+  const c = document.createElement('canvas'); c.width = r.width; c.height = r.height;
+  const g = c.getContext('2d', { alpha: false });
+  const out = c.captureStream(fps).getVideoTracks()[0];
+  const id = setInterval(() => { if (v.videoWidth) { const q = rect({ w: v.videoWidth, h: v.videoHeight }); g.drawImage(v, q.x, q.y, q.width, q.height, 0, 0, c.width, c.height); } }, 1000 / fps);
+  return { track: out, stop: () => { clearInterval(id); out.stop(); v.srcObject = null; } };
 }
 
 // 从预览画面截一帧做封面（没有 ffmpeg 时也有封面）
@@ -455,11 +514,12 @@ async function initDesktop() {
   barOn.checked = cfg.floatingBar !== false;
   $('#title').closest('.field').after(capMode.closest('.field'));
   const capHint = () => {
-    $('#capHint').textContent = { ask: '每次弹出选择框', window: '自动录你最后使用的窗口（例如浏览器）', screen: '自动录鼠标所在的屏幕' }[capMode.value];
+    $('#capHint').textContent = { ask: '每次弹出选择框', window: '自动录你最后使用的窗口（例如浏览器）', screen: '自动录鼠标所在的屏幕', region: '每次开始时按住鼠标拖出一块区域，只录这块' }[capMode.value];
     $('.stage-hint').innerHTML = {
       ask: '点击后选择要录制的 <b>屏幕</b> 或 <b>窗口</b>，也可以按 <b>Ctrl + Shift + R</b>',
       window: '会自动录制你 <b>最后使用的窗口</b>。在浏览器里按 <b>Ctrl + Shift + R</b> 最方便',
       screen: '会自动录制 <b>鼠标所在的屏幕</b>，也可以按 <b>Ctrl + Shift + R</b>',
+      region: '点击后 <b>按住鼠标拖出要录的区域</b>，松开即开始。也可以按 <b>Ctrl + Shift + R</b>',
     }[capMode.value];
   };
   capHint();
@@ -477,6 +537,15 @@ async function initDesktop() {
   let sources = [], type = 'screen', chosen = null, resolveFn = null;
   const render = () => {
     const list = sources.filter(s => s.type === type);
+    if (type === 'region') {
+      grid.innerHTML = `<button class="src region-card on" data-id="region">
+        <div class="region-ill"><i></i><span>按住鼠标拖动框选</span></div>
+        <div class="src-name"><span>点「开始录制」后，在屏幕上按住鼠标拖出要录的区域，松开即开始；Esc 取消</span></div>
+      </button>`;
+      chosen = 'region'; okBtn.disabled = false;
+      for (const b of $('#pickerTabs').children) b.classList.toggle('on', b.dataset.type === type);
+      return;
+    }
     grid.innerHTML = list.length ? list.map(s => `
       <button class="src${s.id === chosen ? ' on' : ''}" data-id="${esc(s.id)}">
         <img class="shot" src="${s.thumb}" alt="">
@@ -486,7 +555,7 @@ async function initDesktop() {
     for (const b of $('#pickerTabs').children) b.classList.toggle('on', b.dataset.type === type);
   };
   const done = v => { if (!resolveFn) return; const f = resolveFn; resolveFn = null; picker.close(); f(v); };
-  $('#pickerTabs').onclick = e => { const b = e.target.closest('button'); if (b) { type = b.dataset.type; render(); } };
+  $('#pickerTabs').onclick = e => { const b = e.target.closest('button'); if (b) { if (type === 'region') chosen = null; type = b.dataset.type; render(); } };
   grid.onclick = e => { const b = e.target.closest('.src'); if (b) { chosen = b.dataset.id; render(); } };
   grid.ondblclick = e => { const b = e.target.closest('.src'); if (b) done(b.dataset.id); };
   okBtn.onclick = () => done(chosen);

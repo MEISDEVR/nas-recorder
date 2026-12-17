@@ -40,7 +40,8 @@ async function createWindow() {
     backgroundColor: '#0c0d0f', title: 'NAS Recorder', show: false,
     icon: path.join(__dirname, 'icons', 'app.png'),
     autoHideMenuBar: true,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false },
+    // 最小化后也要继续处理画面（框选区域录制在本窗口里裁剪画面）
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true, spellcheck: false, backgroundThrottling: false },
   });
   Menu.setApplicationMenu(null);
   win.once('ready-to-show', () => win.show());
@@ -65,7 +66,13 @@ async function createWindow() {
   });
 
   // getDisplayMedia → 弹出应用内的屏幕/窗口选择器
-  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, cb) => {
+    // 只能回调一次。取消时 callback({}) 在新版 Electron 会抛错，页面就一直卡在等待，所以失败时改传 null
+    let answered = false;
+    const callback = v => {
+      if (answered) return; answered = true;
+      try { cb(v); } catch (e) { if (v && !v.video) { try { cb(null); } catch {} } else console.error(e); }
+    };
     try {
       const opts = { types: ['screen', 'window'], thumbnailSize: { width: 480, height: 270 }, fetchWindowIcons: true };
       let sources = await desktopCapturer.getSources(opts);
@@ -73,7 +80,11 @@ async function createWindow() {
       if (!sources.some(s => s.id.startsWith('screen'))) { await new Promise(r => setTimeout(r, 600)); sources = await desktopCapturer.getSources(opts); }
       const isOwn = s => s.name.startsWith('NAS Recorder');
       let chosen = null;
-      if (config.captureMode === 'window') {
+      pendingRegion = null;
+      if (config.captureMode === 'region') {
+        chosen = await pickRegion(sources);
+        if (!chosen) return callback({});
+      } else if (config.captureMode === 'window') {
         // Windows 按 Z 序返回窗口：排除本软件后的第一个，就是你刚才在用的窗口
         chosen = sources.find(s => s.id.startsWith('window') && s.name.trim() && !isOwn(s));
       } else if (config.captureMode === 'screen') {
@@ -89,10 +100,10 @@ async function createWindow() {
         if (win.isMinimized()) win.restore();
         win.focus();
         const id = await askRenderer('pick-source', list);
-        chosen = sources.find(s => s.id === id);
+        chosen = id === 'region' ? await pickRegion(sources) : sources.find(s => s.id === id);
         if (!chosen) return callback({});
       }
-      captureDisplay = displayFor(chosen);
+      if (!pendingRegion) captureDisplay = displayFor(chosen);
       // Windows 支持 loopback：录下整个系统的声音
       callback(request.audioRequested && process.platform === 'win32' ? { video: chosen, audio: 'loopback' } : { video: chosen });
       if (config.minimizeOnRecord) setTimeout(() => win && !win.isDestroyed() && win.minimize(), 150);
@@ -103,6 +114,73 @@ async function createWindow() {
 
   updateThumbar();
 }
+
+// ---------- 框选区域 ----------
+// 在鼠标所在的屏幕上盖一层半透明遮罩，按住拖出矩形。返回该屏幕的录制源，区域存进 pendingRegion，
+// 渲染进程拿到整屏画面后按区域裁剪。
+let pendingRegion = null, frameWin = null;
+function selectRegion(display) {
+  return new Promise(resolve => {
+    const ov = new BrowserWindow({
+      ...display.bounds, frame: false, transparent: true, resizable: false, movable: false, minimizable: false, maximizable: false,
+      alwaysOnTop: true, skipTaskbar: true, hasShadow: false, fullscreenable: false, show: false, enableLargerThanScreen: true,
+      title: 'NAS Recorder Region', backgroundColor: '#00000000',
+      webPreferences: { preload: path.join(__dirname, 'region-preload.js'), contextIsolation: true, sandbox: true },
+    });
+    ov.setAlwaysOnTop(true, 'screen-saver');
+    let settled = false;
+    const finish = v => {
+      if (settled) return; settled = true;
+      ipcMain.removeListener('region:done', onDone);
+      if (!ov.isDestroyed()) ov.destroy();
+      resolve(v);
+    };
+    const onDone = (e, rect) => { if (e.sender === ov.webContents) finish(rect); };
+    ipcMain.on('region:done', onDone);
+    ov.on('closed', () => finish(null));
+    ov.once('ready-to-show', () => { ov.setBounds(display.bounds); ov.show(); ov.focus(); });
+    ov.loadFile(path.join(__dirname, 'region.html'));
+  });
+}
+async function pickRegion(sources) {
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  // 主窗口挡在前面时先藏起来，框选完再说
+  const wasVisible = win && win.isVisible() && !win.isMinimized();
+  if (wasVisible) win.minimize();
+  if (wasVisible) await new Promise(r => setTimeout(r, 250));
+  const rect = await selectRegion(display);
+  const src = sources.find(s => s.id.startsWith('screen') && s.display_id === String(display.id))
+    || sources.find(s => s.id.startsWith('screen'));
+  if (!rect || !src) { if (wasVisible) { win.restore(); win.focus(); } return null; }
+  captureDisplay = display;
+  if (!rect.full) {
+    // 用比例记录，渲染进程按实际画面分辨率换算，不受缩放和清晰度设置影响
+    const vw = rect.vw || display.bounds.width, vh = rect.vh || display.bounds.height;
+    pendingRegion = {
+      fx: rect.x / vw, fy: rect.y / vh, fw: rect.w / vw, fh: rect.h / vh,
+      bounds: { x: Math.round(display.bounds.x + rect.x), y: Math.round(display.bounds.y + rect.y), width: Math.round(rect.w), height: Math.round(rect.h) },
+    };
+  }
+  return src;
+}
+// 录制中在区域外侧画一圈虚线框提示位置（防录入、鼠标可穿透）
+function showFrame(b) {
+  hideFrame();
+  const P = 3;
+  frameWin = new BrowserWindow({
+    x: b.x - P, y: b.y - P, width: b.width + P * 2, height: b.height + P * 2,
+    frame: false, transparent: true, resizable: false, movable: false, focusable: false, skipTaskbar: true, hasShadow: false,
+    alwaysOnTop: true, show: false, title: 'NAS Recorder Frame', backgroundColor: '#00000000', enableLargerThanScreen: true,
+    webPreferences: { sandbox: true, contextIsolation: true },
+  });
+  frameWin.setAlwaysOnTop(true, 'screen-saver');
+  frameWin.setIgnoreMouseEvents(true);
+  frameWin.setContentProtection(true);
+  frameWin.once('ready-to-show', () => frameWin && !frameWin.isDestroyed() && frameWin.showInactive());
+  frameWin.on('closed', () => { frameWin = null; });
+  frameWin.loadFile(path.join(__dirname, 'frame.html'));
+}
+function hideFrame() { if (frameWin && !frameWin.isDestroyed()) frameWin.destroy(); frameWin = null; }
 
 // 主进程 → 渲染进程请求，等待回复
 let reqSeq = 0;
@@ -132,11 +210,17 @@ function updateThumbar(elapsedText = '') {
 const send = (ch, ...a) => win && !win.isDestroyed() && win.webContents.send(ch, ...a);
 
 // ---------- IPC ----------
+// 渲染进程拿到画面后取本次框选的区域（取一次即清空）
+ipcMain.handle('capture:region', () => {
+  const r = pendingRegion; pendingRegion = null;
+  if (r) showFrame(r.bounds);
+  return r ? { fx: r.fx, fy: r.fy, fw: r.fw, fh: r.fh } : null;
+});
 ipcMain.handle('config:get', () => ({ ...config, ffmpeg: server.hasFfmpeg, version: app.getVersion() }));
 ipcMain.handle('config:set', (_e, patch) => {
   if ('minimizeOnRecord' in patch) config.minimizeOnRecord = !!patch.minimizeOnRecord;
   if ('floatingBar' in patch) config.floatingBar = !!patch.floatingBar;
-  if (['ask', 'window', 'screen'].includes(patch.captureMode)) config.captureMode = patch.captureMode;
+  if (['ask', 'window', 'screen', 'region'].includes(patch.captureMode)) config.captureMode = patch.captureMode;
   saveConfig();
   return config;
 });
@@ -197,7 +281,7 @@ function updateBar(state, text, extra) {
   const active = ['countdown', 'recording', 'paused', 'saving'].includes(state);
   if (!config.floatingBar || !active) {
     if (bar && !bar.isDestroyed() && bar.isVisible()) { bar.hide(); bar.webContents.send('bar:state', { state: 'idle' }); }
-    if (state === 'idle') captureDisplay = null;
+    if (state === 'idle') { captureDisplay = null; hideFrame(); }
     return;
   }
   const b = ensureBar();

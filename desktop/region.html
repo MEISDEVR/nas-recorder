@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>NAS Recorder Region</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; cursor: crosshair; user-select: none;
+    font: 13px/1.4 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; }
+  #dim { position: fixed; inset: 0; background: rgba(8, 9, 12, .42); }
+  #sel { position: fixed; display: none; border: 2px solid #ff4b3a; box-sizing: border-box;
+    box-shadow: 0 0 0 100vmax rgba(8, 9, 12, .42); }
+  body.has-sel #dim { display: none; }
+  body.has-sel #sel { display: block; }
+  #size { position: fixed; display: none; padding: 3px 8px; border-radius: 6px; background: #ff4b3a; color: #fff;
+    font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
+  body.has-sel #size { display: block; }
+  #tip { position: fixed; left: 50%; top: 40px; transform: translateX(-50%); padding: 12px 20px; border-radius: 12px;
+    background: rgba(20, 21, 25, .92); color: #f3f3f4; border: 1px solid rgba(255,255,255,.1);
+    box-shadow: 0 10px 30px rgba(0,0,0,.35); white-space: nowrap; pointer-events: none; }
+  #tip b { color: #ff6a5b; font-weight: 600; }
+  #tip small { display: block; margin-top: 3px; color: #a3a4aa; font-size: 12px; }
+  body.dragging #tip { opacity: 0; }
+</style>
+</head>
+<body>
+<div id="dim"></div>
+<div id="sel"></div>
+<div id="size"></div>
+<div id="tip"><b>按住鼠标拖动</b>，框出要录制的区域<small>松开即开始 · 单击 = 录整个屏幕 · Esc 取消</small></div>
+<script>
+  'use strict';
+  const sel = document.getElementById('sel'), size = document.getElementById('size');
+  const dpr = window.devicePixelRatio || 1;
+  let start = null, rect = null;
+  const norm = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+  function draw() {
+    sel.style.left = rect.x + 'px'; sel.style.top = rect.y + 'px';
+    sel.style.width = rect.w + 'px'; sel.style.height = rect.h + 'px';
+    size.textContent = `${Math.round(rect.w * dpr)} × ${Math.round(rect.h * dpr)}`;
+    const below = rect.y + rect.h + 30 < innerHeight;
+    size.style.left = rect.x + 'px';
+    size.style.top = (below ? rect.y + rect.h + 6 : Math.max(4, rect.y - 26)) + 'px';
+  }
+  window.addEventListener('pointerdown', e => {
+    if (e.button !== 0) { window.region.done(null); return; }
+    start = { x: e.clientX, y: e.clientY }; rect = null;
+    document.body.setPointerCapture?.(e.pointerId);
+    document.body.classList.add('dragging');
+  });
+  window.addEventListener('pointermove', e => {
+    if (!start) return;
+    rect = norm(start, { x: e.clientX, y: e.clientY });
+    document.body.classList.toggle('has-sel', rect.w > 2 || rect.h > 2);
+    draw();
+  });
+  window.addEventListener('pointerup', () => {
+    if (!start) return;
+    start = null;
+    // 几乎没拖动：当作单击，录整个屏幕
+    if (!rect || rect.w < 8 || rect.h < 8) return window.region.done({ full: true });
+    if (rect.w < 40 || rect.h < 40) { rect = null; document.body.classList.remove('has-sel', 'dragging'); return; }
+    window.region.done({ x: rect.x, y: rect.y, w: rect.w, h: rect.h, vw: innerWidth, vh: innerHeight });
+  });
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') window.region.done(null); });
+  window.addEventListener('contextmenu', e => e.preventDefault());
+  window.addEventListener('blur', () => window.focus());
+</script>
+</body>
+</html>
