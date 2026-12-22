@@ -21,18 +21,49 @@
   #tip b { color: #ff6a5b; font-weight: 600; }
   #tip small { display: block; margin-top: 3px; color: #a3a4aa; font-size: 12px; }
   body.dragging #tip { opacity: 0; }
+  /* 悬停窗口高亮 */
+  #hl { position: fixed; display: none; box-sizing: border-box; border: 3px solid #ff4b3a; background: rgba(255, 75, 58, .08);
+    box-shadow: 0 0 0 100vmax rgba(8, 9, 12, .42); pointer-events: none; }
+  #hl span { position: absolute; left: -3px; top: -3px; transform: translateY(-100%); max-width: min(520px, 90vw); padding: 4px 10px;
+    border-radius: 6px 6px 0 0; background: #ff4b3a; color: #fff; font-size: 12px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hl.inside span { transform: none; border-radius: 0 0 6px 0; }
+  body.has-hl #dim { display: none; }
+  body.has-hl #hl { display: block; }
+  body.has-sel #hl { display: none; }
 </style>
 </head>
 <body>
 <div id="dim"></div>
 <div id="sel"></div>
 <div id="size"></div>
+<div id="hl"><span></span></div>
 <div id="tip"><b>按住鼠标拖动</b>，框出要录制的区域<small>松开即开始 · 单击 = 录整个屏幕 · Esc 取消</small></div>
 <script>
   'use strict';
   const sel = document.getElementById('sel'), size = document.getElementById('size');
   const dpr = window.devicePixelRatio || 1;
-  let start = null, rect = null;
+  const hl = document.getElementById('hl'), hlName = hl.firstElementChild, tip = document.getElementById('tip');
+  let start = null, rect = null, wins = [], hover = null;
+  window.region.onWindows(list => {
+    wins = Array.isArray(list) ? list : [];
+    if (wins.length) tip.innerHTML = '<b>单击窗口</b> 录这个窗口 · <b>按住拖动</b> 框选区域<small>单击桌面空白 = 录整个屏幕 · Esc 取消</small>';
+  });
+  // 鼠标下最上层的窗口；高亮框裁到本屏幕范围内
+  function hit(x, y) {
+    const w = wins.find(w => x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height);
+    if (!w) return null;
+    const x1 = Math.max(0, w.x), y1 = Math.max(0, w.y), x2 = Math.min(innerWidth, w.x + w.width), y2 = Math.min(innerHeight, w.y + w.height);
+    return { ...w, cx: x1, cy: y1, cw: x2 - x1, ch: y2 - y1 };
+  }
+  function showHover(w) {
+    hover = w;
+    document.body.classList.toggle('has-hl', !!w);
+    if (!w) return;
+    Object.assign(hl.style, { left: w.cx + 'px', top: w.cy + 'px', width: w.cw + 'px', height: w.ch + 'px' });
+    hl.classList.toggle('inside', w.cy < 28);
+    hlName.textContent = w.title;
+  }
   const norm = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
   function draw() {
     sel.style.left = rect.x + 'px'; sel.style.top = rect.y + 'px';
@@ -49,16 +80,20 @@
     document.body.classList.add('dragging');
   });
   window.addEventListener('pointermove', e => {
-    if (!start) return;
+    if (!start) { if (wins.length) showHover(hit(e.clientX, e.clientY)); return; }
     rect = norm(start, { x: e.clientX, y: e.clientY });
     document.body.classList.toggle('has-sel', rect.w > 2 || rect.h > 2);
     draw();
   });
-  window.addEventListener('pointerup', () => {
+  window.addEventListener('pointerup', e => {
     if (!start) return;
     start = null;
-    // 几乎没拖动：当作单击，录整个屏幕
-    if (!rect || rect.w < 8 || rect.h < 8) return window.region.done({ full: true });
+    // 几乎没拖动：当作单击。点在窗口上录这个窗口，点在空白处录整个屏幕
+    if (!rect || rect.w < 8 || rect.h < 8) {
+      const w = wins.length ? hit(e.clientX, e.clientY) : null;
+      if (w && w.cw > 20 && w.ch > 20) return window.region.done({ window: w.hwnd, title: w.title, x: w.cx, y: w.cy, w: w.cw, h: w.ch, vw: innerWidth, vh: innerHeight });
+      return window.region.done({ full: true });
+    }
     if (rect.w < 40 || rect.h < 40) { rect = null; document.body.classList.remove('has-sel', 'dragging'); return; }
     window.region.done({ x: rect.x, y: rect.y, w: rect.w, h: rect.h, vw: innerWidth, vh: innerHeight });
   });

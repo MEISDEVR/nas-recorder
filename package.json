@@ -1,7 +1,7 @@
 {
   "name": "nas-recorder",
   "productName": "NAS Recorder",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "录屏幕、系统声音和麦克风解说，直接保存到本机或 NAS。桌面版 + NAS/Docker 网页版。",
   "main": "desktop/main.js",
   "license": "MIT",
@@ -13,7 +13,8 @@
     "dist": "electron-builder --win nsis portable --x64 --publish never"
   },
   "dependencies": {
-    "ffmpeg-static": "^5.3.0"
+    "ffmpeg-static": "^5.3.0",
+    "koffi": "^3.5.1"
   },
   "devDependencies": {
     "electron": "^45.0.0",
@@ -33,7 +34,9 @@
       "package.json"
     ],
     "asarUnpack": [
-      "node_modules/ffmpeg-static/**"
+      "node_modules/ffmpeg-static/**",
+      "node_modules/koffi/**",
+      "node_modules/@koromix/**"
     ],
     "win": {
       "icon": "build/icon.ico",

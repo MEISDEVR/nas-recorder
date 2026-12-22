@@ -126,13 +126,22 @@ async function startRecording() {
   if (h && !window.desktop) { video.height = { ideal: h, max: h }; video.width = { ideal: Math.round(h * 16 / 9), max: Math.round(h * 16 / 9) }; }
 
   let display, mic;
+  const ask = () => navigator.mediaDevices.getDisplayMedia({
+    video, audio: ui.sysAudio.checked ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
+    systemAudio: ui.sysAudio.checked ? 'include' : 'exclude', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
+  });
   try {
-    display = await navigator.mediaDevices.getDisplayMedia({
-      video, audio: ui.sysAudio.checked ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
-      systemAudio: ui.sysAudio.checked ? 'include' : 'exclude', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
-    });
+    try { display = await ask(); }
+    catch (e) {
+      // 桌面版：已经选好了录制对象，系统偶发拒绝（Invalid capture constraints 等），用同一个对象自动再试一次
+      if (e.name === 'NotAllowedError' || !(await window.desktop?.retryCapture?.().catch(() => false))) throw e;
+      await sleep(300);
+      display = await ask();
+    }
   } catch (e) {
-    if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') toast('无法开始录屏：' + e.message, true);
+    // 用户取消不提示；其它失败要说出来，不能没反应
+    const cancelled = e.name === 'NotAllowedError' || (e.name === 'AbortError' && window.desktop && !/constraint/i.test(e.message));
+    if (!cancelled) toast('无法开始录屏：' + e.message + '，请再试一次', true);
     return;
   }
   stopMicPreview();
@@ -514,12 +523,12 @@ async function initDesktop() {
   barOn.checked = cfg.floatingBar !== false;
   $('#title').closest('.field').after(capMode.closest('.field'));
   const capHint = () => {
-    $('#capHint').textContent = { ask: '每次弹出选择框', window: '自动录你最后使用的窗口（例如浏览器）', screen: '自动录鼠标所在的屏幕', region: '每次开始时按住鼠标拖出一块区域，只录这块' }[capMode.value];
+    $('#capHint').textContent = { ask: '每次弹出选择框', window: '自动录你最后使用的窗口（例如浏览器）', screen: '自动录鼠标所在的屏幕', region: '开始时单击选一个窗口，或按住拖出一块区域' }[capMode.value];
     $('.stage-hint').innerHTML = {
       ask: '点击后选择要录制的 <b>屏幕</b> 或 <b>窗口</b>，也可以按 <b>Ctrl + Shift + R</b>',
       window: '会自动录制你 <b>最后使用的窗口</b>。在浏览器里按 <b>Ctrl + Shift + R</b> 最方便',
       screen: '会自动录制 <b>鼠标所在的屏幕</b>，也可以按 <b>Ctrl + Shift + R</b>',
-      region: '点击后 <b>按住鼠标拖出要录的区域</b>，松开即开始。也可以按 <b>Ctrl + Shift + R</b>',
+      region: '点击后 <b>单击要录的窗口</b>，或 <b>按住鼠标拖出区域</b>。也可以按 <b>Ctrl + Shift + R</b>',
     }[capMode.value];
   };
   capHint();
@@ -539,8 +548,8 @@ async function initDesktop() {
     const list = sources.filter(s => s.type === type);
     if (type === 'region') {
       grid.innerHTML = `<button class="src region-card on" data-id="region">
-        <div class="region-ill"><i></i><span>按住鼠标拖动框选</span></div>
-        <div class="src-name"><span>点「开始录制」后，在屏幕上按住鼠标拖出要录的区域，松开即开始；Esc 取消</span></div>
+        <div class="region-ill"><i></i><span>在屏幕上选取</span></div>
+        <div class="src-name"><span>点「开始录制」后：鼠标移到窗口上单击，录这个窗口；按住拖动，录框出的区域；Esc 取消</span></div>
       </button>`;
       chosen = 'region'; okBtn.disabled = false;
       for (const b of $('#pickerTabs').children) b.classList.toggle('on', b.dataset.type === type);

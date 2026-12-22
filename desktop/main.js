@@ -12,6 +12,7 @@ try {
 } catch {}
 
 const server = require('../server.js');
+const { listWindows } = require('./winlist.js');
 
 if (!app.requestSingleInstanceLock()) app.quit();
 
@@ -81,7 +82,12 @@ async function createWindow() {
       const isOwn = s => s.name.startsWith('NAS Recorder');
       let chosen = null;
       pendingRegion = null;
-      if (config.captureMode === 'region') {
+      const retry = retryChoice && Date.now() - retryChoice.t < 15000 ? retryChoice : null;
+      retryChoice = null; lastChoice = null;
+      if (retry && (chosen = sources.find(s => s.id === retry.id))) {
+        // 上一次选好了但系统没给画面：直接用同一个录制源再要一次，不再让用户重选
+        pendingRegion = retry.region;
+      } else if (config.captureMode === 'region') {
         chosen = await pickRegion(sources);
         if (!chosen) return callback({});
       } else if (config.captureMode === 'window') {
@@ -104,6 +110,7 @@ async function createWindow() {
         if (!chosen) return callback({});
       }
       if (!pendingRegion) captureDisplay = displayFor(chosen);
+      lastChoice = { id: chosen.id, region: pendingRegion, t: Date.now() };
       // Windows 支持 loopback：录下整个系统的声音
       callback(request.audioRequested && process.platform === 'win32' ? { video: chosen, audio: 'loopback' } : { video: chosen });
       if (config.minimizeOnRecord) setTimeout(() => win && !win.isDestroyed() && win.minimize(), 150);
@@ -135,12 +142,35 @@ function selectRegion(display) {
       if (!ov.isDestroyed()) ov.destroy();
       resolve(v);
     };
-    const onDone = (e, rect) => { if (e.sender === ov.webContents) finish(rect); };
+    // 页面坐标是相对遮罩窗口的。Windows 缩放 125%/150% 时遮罩窗口不一定正好盖住整块屏幕，
+    // 所以按窗口的实际位置换算成屏幕坐标（DIP），不能假设窗口左上角就是屏幕左上角
+    const onDone = (e, rect) => {
+      if (e.sender !== ov.webContents) return;
+      if (rect && !rect.full && !ov.isDestroyed()) {
+        const cb = ov.getContentBounds();
+        const kx = rect.vw ? cb.width / rect.vw : 1, ky = rect.vh ? cb.height / rect.vh : 1;
+        rect.abs = { x: cb.x + rect.x * kx, y: cb.y + rect.y * ky, width: rect.w * kx, height: rect.h * ky };
+      }
+      finish(rect);
+    };
     ipcMain.on('region:done', onDone);
     ov.on('closed', () => finish(null));
-    ov.once('ready-to-show', () => { ov.setBounds(display.bounds); ov.show(); ov.focus(); });
+    ov.once('ready-to-show', () => {
+      ov.setBounds(display.bounds); ov.show(); ov.focus();
+      // 窗口列表按遮罩窗口的实际位置换算，和页面里的鼠标坐标对得上
+      if (!ov.isDestroyed()) ov.webContents.send('region:windows', windowsOn(ov.getContentBounds()));
+    });
     ov.loadFile(path.join(__dirname, 'region.html'));
   });
+}
+// 遮罩窗口范围内的窗口，换算成相对遮罩窗口的 DIP 坐标（页面里的鼠标坐标就是这个）
+function windowsOn(b) {
+  let list = [];
+  try { list = listWindows(process.pid); } catch {}
+  return list.map(w => {
+    const r = process.platform === 'win32' ? screen.screenToDipRect(null, { x: w.x, y: w.y, width: w.width, height: w.height }) : w;
+    return { hwnd: w.hwnd, title: w.title, x: r.x - b.x, y: r.y - b.y, width: r.width, height: r.height };
+  }).filter(w => w.x < b.width && w.y < b.height && w.x + w.width > 0 && w.y + w.height > 0);
 }
 async function pickRegion(sources) {
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -149,17 +179,32 @@ async function pickRegion(sources) {
   if (wasVisible) win.minimize();
   if (wasVisible) await new Promise(r => setTimeout(r, 250));
   const rect = await selectRegion(display);
-  const src = sources.find(s => s.id.startsWith('screen') && s.display_id === String(display.id))
+  const findScreen = () => sources.find(s => s.id.startsWith('screen') && s.display_id === String(display.id))
     || sources.find(s => s.id.startsWith('screen'));
+  let src = rect && findScreen();
+  if (rect && !src) {
+    // 选择前拿的录制源列表偶发不全，框选完再取一次
+    try { sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } }); } catch {}
+    src = findScreen();
+  }
   if (!rect || !src) { if (wasVisible) { win.restore(); win.focus(); } return null; }
   captureDisplay = display;
-  if (!rect.full) {
-    // 用比例记录，渲染进程按实际画面分辨率换算，不受缩放和清晰度设置影响
-    const vw = rect.vw || display.bounds.width, vh = rect.vh || display.bounds.height;
-    pendingRegion = {
-      fx: rect.x / vw, fy: rect.y / vh, fw: rect.w / vw, fh: rect.h / vh,
-      bounds: { x: Math.round(display.bounds.x + rect.x), y: Math.round(display.bounds.y + rect.y), width: Math.round(rect.w), height: Math.round(rect.h) },
-    };
+  if (rect.window) {
+    // 优先直接录这个窗口：窗口移动、被别的窗口挡住都照样录。找不到对应的录制源时退回按窗口位置框选
+    const ws = sources.find(s => s.id.startsWith('window:') && s.id.split(':')[1] === rect.window);
+    if (ws) { send('source-chosen', ws.name || rect.title, 'window'); return ws; }
+  }
+  if (!rect.full && rect.abs) {
+    // 屏幕坐标 → 相对整块屏幕的比例；渲染进程按实际画面分辨率换算，不受缩放和清晰度设置影响
+    const d = display.bounds, a = rect.abs;
+    const x1 = Math.max(d.x, a.x), y1 = Math.max(d.y, a.y);
+    const x2 = Math.min(d.x + d.width, a.x + a.width), y2 = Math.min(d.y + d.height, a.y + a.height);
+    if (x2 - x1 >= 20 && y2 - y1 >= 20) {
+      pendingRegion = {
+        fx: (x1 - d.x) / d.width, fy: (y1 - d.y) / d.height, fw: (x2 - x1) / d.width, fh: (y2 - y1) / d.height,
+        bounds: { x: Math.round(x1), y: Math.round(y1), width: Math.round(x2 - x1), height: Math.round(y2 - y1) },
+      };
+    }
   }
   return src;
 }
@@ -210,6 +255,13 @@ function updateThumbar(elapsedText = '') {
 const send = (ch, ...a) => win && !win.isDestroyed() && win.webContents.send(ch, ...a);
 
 // ---------- IPC ----------
+// 选好了录制源但 getDisplayMedia 仍然失败（偶发）：渲染进程请求用同一个源重试一次。没有选过（用户取消）则返回 false
+let lastChoice = null, retryChoice = null;
+ipcMain.handle('capture:retry', () => {
+  if (!lastChoice || Date.now() - lastChoice.t > 15000) return false;
+  retryChoice = lastChoice; lastChoice = null;
+  return true;
+});
 // 渲染进程拿到画面后取本次框选的区域（取一次即清空）
 ipcMain.handle('capture:region', () => {
   const r = pendingRegion; pendingRegion = null;
