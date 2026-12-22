@@ -6,9 +6,20 @@
 <title>NAS Recorder Frame</title>
 <style>
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
-  /* 录制区域外侧的虚线框，只是提示位置，不会被录进去 */
-  div { position: fixed; inset: 0; border: 2px dashed #ff4b3a; box-sizing: border-box; }
+  /* 画在录制范围外侧的 6px 框：外 1px 深色 + 4px 红 + 内 1px 白，深色、浅色背景上都看得清。
+     本窗口开了防录入，不会出现在视频里 */
+  .f { position: fixed; inset: 0; box-sizing: border-box; border: 1px solid rgba(0, 0, 0, .7); }
+  .f::before { content: ''; position: absolute; inset: 0; border: 4px solid #ff3b2f; }
+  .f::after { content: ''; position: absolute; inset: 4px; border: 1px solid rgba(255, 255, 255, .9); }
+  /* 四个角加粗，一眼能看出边界 */
+  .c { position: fixed; width: 26px; height: 26px; border: 0 solid #ff3b2f; }
+  .tl { left: 0; top: 0; border-left-width: 6px; border-top-width: 6px; }
+  .tr { right: 0; top: 0; border-right-width: 6px; border-top-width: 6px; }
+  .bl { left: 0; bottom: 0; border-left-width: 6px; border-bottom-width: 6px; }
+  .br { right: 0; bottom: 0; border-right-width: 6px; border-bottom-width: 6px; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  .f::before { animation: pulse 2.4s ease-in-out infinite; }
 </style>
 </head>
-<body><div></div></body>
+<body><div class="f"></div><i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i></body>
 </html>

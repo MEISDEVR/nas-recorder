@@ -191,7 +191,8 @@ async function startRecording() {
     session: null, queue: [], uploading: false, seq: 0, sent: 0, failed: false,
     started: 0, pausedAt: 0, pausedTotal: 0, timerId: 0, ended: false,
   };
-  display.getVideoTracks()[0].addEventListener('ended', () => stopRecording());
+  // 录制对象没了（窗口被关闭、显示器断开、系统收回权限）就结束并保存，并说明原因
+  display.getVideoTracks()[0].addEventListener('ended', () => { if (rec && !rec.ended) toast('录制对象已关闭或不可用，已自动结束并保存', true); stopRecording(); });
 
   try {
     rec.session = await api('/api/recordings', { method: 'POST', body: JSON.stringify({ title: ui.title.value, ext: fmt.ext, mime: fmt.mime, width: settings.width, height: settings.height }) });
@@ -211,6 +212,7 @@ async function startRecording() {
   rec.mr = mr;
   mr.ondataavailable = e => { if (e.data && e.data.size) { rec.queue.push(e.data); pump(); } };
   mr.onstop = () => finish();
+  mr.onerror = e => { console.error(e); toast('录制出错，已保存到出错前：' + (e.error?.message || e.error?.name || '未知错误'), true); };
   mr.start(2000); // 每 2 秒切一段，边录边传，浏览器崩了也只丢最后两秒
   rec.started = performance.now();
   rec.timerId = setInterval(updateTimer, 250);

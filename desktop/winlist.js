@@ -61,4 +61,18 @@ function listWindows(excludePid) {
   return out;
 }
 
-module.exports = { listWindows };
+// 单个窗口当前的位置（物理像素）；窗口已关闭或最小化时返回 null
+function windowRect(hwnd) {
+  const a = load();
+  if (!a) return null;
+  try {
+    const h = Number(hwnd);
+    if (!a.IsWindowVisible(h) || a.IsIconic(h)) return null;
+    const buf = Buffer.alloc(16);
+    if (a.DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, buf, 16) !== 0) return null;
+    const l = buf.readInt32LE(0), t = buf.readInt32LE(4), r = buf.readInt32LE(8), b = buf.readInt32LE(12);
+    return r - l > 0 && b - t > 0 ? { x: l, y: t, width: r - l, height: b - t } : null;
+  } catch { return null; }
+}
+
+module.exports = { listWindows, windowRect };

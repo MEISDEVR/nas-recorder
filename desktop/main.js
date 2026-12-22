@@ -12,9 +12,16 @@ try {
 } catch {}
 
 const server = require('../server.js');
-const { listWindows } = require('./winlist.js');
+const { listWindows, windowRect } = require('./winlist.js');
 
 if (!app.requestSingleInstanceLock()) app.quit();
+
+// 录制时主窗口会最小化。Windows 会把最小化/被挡住的窗口当成「后台」，降低定时器和画面处理频率，
+// 表现为倒计时一结束计时就停、画面卡住像暂停了。录屏软件需要关掉这些后台节流
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,IntensiveWakeUpThrottling');
 
 const CONFIG_FILE = path.join(app.getPath('userData'), 'config.json');
 const config = Object.assign(
@@ -81,7 +88,7 @@ async function createWindow() {
       if (!sources.some(s => s.id.startsWith('screen'))) { await new Promise(r => setTimeout(r, 600)); sources = await desktopCapturer.getSources(opts); }
       const isOwn = s => s.name.startsWith('NAS Recorder');
       let chosen = null;
-      pendingRegion = null;
+      pendingRegion = null; pendingWindow = null;
       const retry = retryChoice && Date.now() - retryChoice.t < 15000 ? retryChoice : null;
       retryChoice = null; lastChoice = null;
       if (retry && (chosen = sources.find(s => s.id === retry.id))) {
@@ -125,7 +132,7 @@ async function createWindow() {
 // ---------- 框选区域 ----------
 // 在鼠标所在的屏幕上盖一层半透明遮罩，按住拖出矩形。返回该屏幕的录制源，区域存进 pendingRegion，
 // 渲染进程拿到整屏画面后按区域裁剪。
-let pendingRegion = null, frameWin = null;
+let pendingRegion = null, pendingWindow = null, frameWin = null, frameTimer = null;
 function selectRegion(display) {
   return new Promise(resolve => {
     const ov = new BrowserWindow({
@@ -192,7 +199,7 @@ async function pickRegion(sources) {
   if (rect.window) {
     // 优先直接录这个窗口：窗口移动、被别的窗口挡住都照样录。找不到对应的录制源时退回按窗口位置框选
     const ws = sources.find(s => s.id.startsWith('window:') && s.id.split(':')[1] === rect.window);
-    if (ws) { send('source-chosen', ws.name || rect.title, 'window'); return ws; }
+    if (ws) { pendingWindow = rect.window; send('source-chosen', ws.name || rect.title, 'window'); return ws; }
   }
   if (!rect.full && rect.abs) {
     // 屏幕坐标 → 相对整块屏幕的比例；渲染进程按实际画面分辨率换算，不受缩放和清晰度设置影响
@@ -209,11 +216,12 @@ async function pickRegion(sources) {
   return src;
 }
 // 录制中在区域外侧画一圈虚线框提示位置（防录入、鼠标可穿透）
+const FRAME_PAD = 6; // 框画在录制范围外侧，不压住画面
+function frameBoundsFor(b) { return { x: Math.round(b.x - FRAME_PAD), y: Math.round(b.y - FRAME_PAD), width: Math.round(b.width + FRAME_PAD * 2), height: Math.round(b.height + FRAME_PAD * 2) }; }
 function showFrame(b) {
   hideFrame();
-  const P = 3;
   frameWin = new BrowserWindow({
-    x: b.x - P, y: b.y - P, width: b.width + P * 2, height: b.height + P * 2,
+    ...frameBoundsFor(b),
     frame: false, transparent: true, resizable: false, movable: false, focusable: false, skipTaskbar: true, hasShadow: false,
     alwaysOnTop: true, show: false, title: 'NAS Recorder Frame', backgroundColor: '#00000000', enableLargerThanScreen: true,
     webPreferences: { sandbox: true, contextIsolation: true },
@@ -225,7 +233,23 @@ function showFrame(b) {
   frameWin.on('closed', () => { frameWin = null; });
   frameWin.loadFile(path.join(__dirname, 'frame.html'));
 }
-function hideFrame() { if (frameWin && !frameWin.isDestroyed()) frameWin.destroy(); frameWin = null; }
+function hideFrame() { clearInterval(frameTimer); frameTimer = null; if (frameWin && !frameWin.isDestroyed()) frameWin.destroy(); frameWin = null; }
+// 录单个窗口时，框跟着窗口走；窗口最小化时先藏起来
+function followWindow(hwnd) {
+  const dip = () => { const r = windowRect(hwnd); return r && (process.platform === 'win32' ? screen.screenToDipRect(null, r) : r); };
+  const first = dip();
+  if (!first) return;
+  showFrame(first);
+  let last = JSON.stringify(first);
+  frameTimer = setInterval(() => {
+    if (!frameWin || frameWin.isDestroyed()) return;
+    const r = dip();
+    if (!r) { if (frameWin.isVisible()) frameWin.hide(); return; }
+    const k = JSON.stringify(r);
+    if (k !== last) { last = k; frameWin.setBounds(frameBoundsFor(r)); }
+    if (!frameWin.isVisible()) frameWin.showInactive();
+  }, 200);
+}
 
 // 主进程 → 渲染进程请求，等待回复
 let reqSeq = 0;
@@ -265,7 +289,9 @@ ipcMain.handle('capture:retry', () => {
 // 渲染进程拿到画面后取本次框选的区域（取一次即清空）
 ipcMain.handle('capture:region', () => {
   const r = pendingRegion; pendingRegion = null;
+  const w = pendingWindow; pendingWindow = null;
   if (r) showFrame(r.bounds);
+  else if (w) followWindow(w);
   return r ? { fx: r.fx, fy: r.fy, fw: r.fw, fh: r.fh } : null;
 });
 ipcMain.handle('config:get', () => ({ ...config, ffmpeg: server.hasFfmpeg, version: app.getVersion() }));
