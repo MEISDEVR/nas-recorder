@@ -114,7 +114,19 @@ function stopMicPreview() {
 // ---------- 录制 ----------
 let rec = null; // 当前录制会话
 
+// 正在选择录制对象 / 准备中：再按开始键或快捷键不能再开一次
+let starting = false;
 async function startRecording() {
+  if (starting || rec) return;
+  starting = true;
+  try { await startRecordingInner(); }
+  finally {
+    starting = false;
+    // 没开始成功（取消、出错）：通知桌面版把为录制而最小化的窗口还原
+    if (!rec) window.desktop?.setRecState('idle', '', deskExtra());
+  }
+}
+async function startRecordingInner() {
   if (!navigator.mediaDevices?.getDisplayMedia) return toast('当前页面无法录屏：请用 HTTPS 地址打开', true);
   const fmt = supported.find(f => f.ext === ui.format.value) || supported[0];
   if (!fmt) return toast('浏览器不支持 MediaRecorder，请换 Chrome / Edge', true);
@@ -181,7 +193,8 @@ async function startRecording() {
   const stream = new MediaStream(tracks);
 
   ui.preview.srcObject = cropper ? new MediaStream([vTrack]) : display; ui.preview.play().catch(() => {});
-  const settings = vTrack.getSettings();
+  const settings = { ...vTrack.getSettings() };
+  if (cropper) { settings.width = cropper.width; settings.height = cropper.height; }
   const pixels = (settings.width || 1920) * (settings.height || 1080);
   const vbps = Math.round(Math.min(24e6, Math.max(3e6, pixels * (settings.frameRate || fps) * 0.12)));
 
@@ -192,7 +205,7 @@ async function startRecording() {
     started: 0, pausedAt: 0, pausedTotal: 0, timerId: 0, ended: false,
   };
   // 录制对象没了（窗口被关闭、显示器断开、系统收回权限）就结束并保存，并说明原因
-  display.getVideoTracks()[0].addEventListener('ended', () => { if (rec && !rec.ended) toast('录制对象已关闭或不可用，已自动结束并保存', true); stopRecording(); });
+  display.getVideoTracks()[0].addEventListener('ended', () => { if (rec && !rec.ended) toast(rec.mr ? '录制对象已关闭或不可用，已自动结束并保存' : '录制对象已关闭或不可用，本次没有开始', true); stopRecording(); });
 
   try {
     rec.session = await api('/api/recordings', { method: 'POST', body: JSON.stringify({ title: ui.title.value, ext: fmt.ext, mime: fmt.mime, width: settings.width, height: settings.height }) });
@@ -259,7 +272,8 @@ async function cropTrack(src, region, fps) {
     });
     const ac = new AbortController();
     proc.readable.pipeThrough(transform, { signal: ac.signal }).pipeTo(gen.writable, { signal: ac.signal }).catch(() => {});
-    return { track: gen, stop: () => { ac.abort(); gen.stop(); } };
+    const first = rect({ w: W, h: H });
+    return { track: gen, width: first.width, height: first.height, stop: () => { ac.abort(); gen.stop(); } };
   }
   // 兜底：video → canvas → captureStream
   const v = document.createElement('video');
@@ -270,7 +284,7 @@ async function cropTrack(src, region, fps) {
   const g = c.getContext('2d', { alpha: false });
   const out = c.captureStream(fps).getVideoTracks()[0];
   const id = setInterval(() => { if (v.videoWidth) { const q = rect({ w: v.videoWidth, h: v.videoHeight }); g.drawImage(v, q.x, q.y, q.width, q.height, 0, 0, c.width, c.height); } }, 1000 / fps);
-  return { track: out, stop: () => { clearInterval(id); out.stop(); v.srcObject = null; } };
+  return { track: out, width: c.width, height: c.height, stop: () => { clearInterval(id); out.stop(); v.srcObject = null; } };
 }
 
 // 从预览画面截一帧做封面（没有 ffmpeg 时也有封面）
@@ -340,7 +354,7 @@ async function pump() {
       try {
         const res = await fetch(`/api/sessions/${r.session.id}/chunks/${r.seq}`, { method: 'PUT', body: blob });
         if (res.ok) break;
-        if (res.status === 409) { const j = await res.json(); r.seq = j.expected; continue; }
+        if (res.status === 409) { const j = await res.json(); if (j.expected === r.seq) await sleep(200); r.seq = j.expected; continue; }
         throw new Error(res.status);
       } catch {
         r.failed = true; updateSync();
@@ -440,7 +454,8 @@ function renderLibrary() {
     </article>`;
   }).join('');
 }
-ui.grid.addEventListener('click', async e => {
+ui.grid.addEventListener('click', e => libAction(e).catch(err => toast(err.message, true)));
+async function libAction(e) {
   const btn = e.target.closest('[data-act]'); if (!btn) return;
   const file = btn.closest('.card').dataset.file;
   const item = items.find(i => i.file === file);
@@ -448,13 +463,29 @@ ui.grid.addEventListener('click', async e => {
   if (act === 'play') openPlayer(item);
   if (act === 'reveal') window.desktop?.showFile(file);
   if (act === 'rename') {
-    const t = prompt('新标题', item.title);
+    const t = await askText('重命名', item.title);
     if (t && t.trim()) { await api(`/api/recordings/${encodeURIComponent(file)}`, { method: 'PATCH', body: JSON.stringify({ title: t }) }); loadLibrary(); }
   }
   if (act === 'del' && confirm(`删除「${item.title}」？\n文件会从 NAS 上移除，无法恢复。`)) {
     await api(`/api/recordings/${encodeURIComponent(file)}`, { method: 'DELETE' }); toast('已删除'); loadLibrary();
   }
-});
+}
+
+// 文字输入框。桌面版（Electron）不支持 window.prompt()，调用会直接返回 null，所以自己做一个
+function askText(title, value, okLabel = '确定') {
+  return new Promise(resolve => {
+    const d = document.createElement('dialog');
+    d.className = 'ask';
+    d.innerHTML = `<form method="dialog"><h3></h3><input type="text" maxlength="80"><div class="ask-acts">
+      <button value="cancel" class="btn ghost">取消</button><button value="ok" class="btn primary"></button></div></form>`;
+    d.querySelector('h3').textContent = title;
+    const input = d.querySelector('input'); input.value = value || '';
+    d.querySelector('[value=ok]').textContent = okLabel;
+    if (okLabel === '关闭') d.querySelector('[value=cancel]').remove();
+    d.addEventListener('close', () => { const ok = d.returnValue === 'ok'; d.remove(); resolve(ok ? input.value : null); });
+    document.body.append(d); d.showModal(); input.select();
+  });
+}
 
 let playing = null;
 function openPlayer(item) {
@@ -471,7 +502,7 @@ $('#playerClose').onclick = () => ui.player.close();
 ui.player.addEventListener('click', e => { if (e.target === ui.player) ui.player.close(); });
 $('#playerCopy').onclick = async () => {
   const url = location.origin + `/media/${encodeURIComponent(playing.file)}`;
-  try { await navigator.clipboard.writeText(url); toast('链接已复制'); } catch { prompt('复制链接', url); }
+  try { await navigator.clipboard.writeText(url); toast('链接已复制'); } catch { askText('复制链接', url, '关闭'); }
 };
 ui.playerTitle.addEventListener('change', async () => {
   if (!ui.playerTitle.value.trim()) return;

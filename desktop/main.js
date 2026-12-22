@@ -31,7 +31,7 @@ const config = Object.assign(
 const saveConfig = () => { try { fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true }); fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {} };
 
 let win = null;
-let recState = 'idle';
+let recState = 'idle', minimizedForRec = false;
 const icon = name => nativeImage.createFromPath(path.join(__dirname, 'icons', name));
 
 function applySaveDir(dir) {
@@ -66,6 +66,11 @@ async function createWindow() {
   win.webContents.on('will-navigate', (e, url) => { if (!okOrigin(url)) { e.preventDefault(); if (/^https:\/\//.test(url)) shell.openExternal(url); } });
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
 
+  // 录像库里点「下载」：弹出另存为，默认放「下载」文件夹、用录像原来的文件名
+  session.defaultSession.on('will-download', (_e, item) => {
+    item.setSaveDialogOptions({ title: '另存为', defaultPath: path.join(app.getPath('downloads'), item.getFilename()) });
+  });
+
   // 录制中关闭窗口要确认
   win.on('close', e => {
     if (recState === 'idle' || recState === 'countdown') return;
@@ -93,7 +98,7 @@ async function createWindow() {
       retryChoice = null; lastChoice = null;
       if (retry && (chosen = sources.find(s => s.id === retry.id))) {
         // 上一次选好了但系统没给画面：直接用同一个录制源再要一次，不再让用户重选
-        pendingRegion = retry.region;
+        pendingRegion = retry.region; pendingWindow = retry.window;
       } else if (config.captureMode === 'region') {
         chosen = await pickRegion(sources);
         if (!chosen) return callback({});
@@ -117,10 +122,10 @@ async function createWindow() {
         if (!chosen) return callback({});
       }
       if (!pendingRegion) captureDisplay = displayFor(chosen);
-      lastChoice = { id: chosen.id, region: pendingRegion, t: Date.now() };
+      lastChoice = { id: chosen.id, region: pendingRegion, window: pendingWindow, t: Date.now() };
       // Windows 支持 loopback：录下整个系统的声音
       callback(request.audioRequested && process.platform === 'win32' ? { video: chosen, audio: 'loopback' } : { video: chosen });
-      if (config.minimizeOnRecord) setTimeout(() => win && !win.isDestroyed() && win.minimize(), 150);
+      if (config.minimizeOnRecord) setTimeout(() => { if (win && !win.isDestroyed()) { minimizedForRec = true; win.minimize(); } }, 150);
     } catch (e) {
       console.error(e); callback({});
     }
@@ -318,7 +323,9 @@ ipcMain.handle('file:show', (_e, file) => {
 ipcMain.on('rec:state', (_e, state, elapsedText, extra) => {
   const changed = state !== recState;
   recState = state;
-  if (changed && state === 'idle' && win && win.isMinimized()) { win.restore(); win.focus(); }
+  // 录制结束，或为录制最小化了却没开始成功（出错时要让人看到提示）：把主窗口还原
+  if (state === 'idle' && (changed || minimizedForRec) && win && win.isMinimized()) { win.restore(); win.focus(); }
+  if (state === 'idle') minimizedForRec = false;
   updateThumbar(elapsedText);
   updateBar(state, elapsedText, extra || {});
 });

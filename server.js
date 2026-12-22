@@ -94,8 +94,9 @@ function ensureCert() {
 
 // ---------- 路由 ----------
 async function handle(req, res) {
-  const url = new URL(req.url, 'http://x');
-  const p = decodeURIComponent(url.pathname);
+  let url, p;
+  try { url = new URL(req.url, 'http://x'); p = decodeURIComponent(url.pathname); }
+  catch { return send(res, 400, 'Bad request'); }
 
   // 桌面版：只接受本软件自己的请求（挡住 DNS rebinding 和其它网页的跨站请求）
   if (localOrigin) {
@@ -150,11 +151,15 @@ async function handle(req, res) {
       if (!s) return send(res, 404, { error: 'session not found' });
       const seq = +m[2];
       if (seq < s.nextSeq) { req.resume(); return send(res, 200, { ok: true, dup: true }); }
-      if (seq > s.nextSeq) { req.resume(); return send(res, 409, { error: 'out of order', expected: s.nextSeq }); }
-      const bufs = []; let size = 0;
-      for await (const c of req) { size += c.length; if (size > MAX_CHUNK) return send(res, 413, { error: 'chunk too large' }); bufs.push(c); }
-      await fsp.appendFile(path.join(DATA_DIR, s.file), Buffer.concat(bufs));
-      s.nextSeq++; s.touched = Date.now();
+      if (seq > s.nextSeq || s.writing) { req.resume(); return send(res, 409, { error: 'out of order', expected: s.nextSeq }); }
+      // 同一段正在写入时，重试请求不能再追加一遍（会把视频写坏）
+      s.writing = true;
+      try {
+        const bufs = []; let size = 0;
+        for await (const c of req) { size += c.length; if (size > MAX_CHUNK) return send(res, 413, { error: 'chunk too large' }); bufs.push(c); }
+        await fsp.appendFile(path.join(DATA_DIR, s.file), Buffer.concat(bufs));
+        s.nextSeq++; s.touched = Date.now();
+      } finally { s.writing = false; }
       return send(res, 200, { ok: true, next: s.nextSeq });
     }
 
@@ -192,6 +197,7 @@ async function handle(req, res) {
         return send(res, 200, { ok: true });
       }
       if (req.method === 'DELETE') {
+        if ([...sessions.values()].some(s => s.file === file)) return send(res, 409, { error: '正在录制，结束后再删除' });
         await fsp.rm(full, { force: true });
         await fsp.rm(metaPath(file), { force: true });
         await fsp.rm(path.join(DATA_DIR, '.thumbs', file + '.jpg'), { force: true });

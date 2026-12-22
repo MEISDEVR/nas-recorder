@@ -287,3 +287,11 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; margin-right: 3p
 .region-ill i { position: absolute; left: 22%; top: 24%; width: 52%; height: 50%; border: 2px solid var(--rec); box-shadow: 0 0 0 100vmax rgba(0,0,0,.35); }
 .region-ill span { position: relative; font-size: 13px; color: var(--text); background: rgba(12,13,15,.75); padding: 4px 10px; border-radius: 6px; }
 .region-card .src-name span { white-space: normal; }
+
+/* 文字输入框（重命名等） */
+.ask { width: min(420px, 92vw); padding: 0; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); color: var(--text); }
+.ask::backdrop { background: rgba(5, 5, 7, .6); }
+.ask form { display: grid; gap: 14px; padding: 18px 20px; }
+.ask h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.ask input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid var(--line-2); border-radius: 9px; background: var(--bg-2); color: var(--text); font: inherit; }
+.ask-acts { display: flex; justify-content: flex-end; gap: 8px; }
