@@ -29,6 +29,16 @@ jobs:
         env:
           APP_EXE: ${{ github.workspace }}\dist\win-unpacked\NAS Recorder.exe
         continue-on-error: true
+      - name: Run screen fake-mic 150%
+        run: node test/e2e.js screen "--use-fake-device-for-media-stream --force-device-scale-factor=1.5"
+        env:
+          APP_EXE: ${{ github.workspace }}\dist\win-unpacked\NAS Recorder.exe
+        continue-on-error: true
+      - name: Run region fake-mic 150%
+        run: node test/e2e.js region "--use-fake-device-for-media-stream --force-device-scale-factor=1.5"
+        env:
+          APP_EXE: ${{ github.workspace }}\dist\win-unpacked\NAS Recorder.exe
+        continue-on-error: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
