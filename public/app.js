@@ -138,17 +138,22 @@ async function startRecordingInner() {
   if (h && !window.desktop) { video.height = { ideal: h, max: h }; video.width = { ideal: Math.round(h * 16 / 9), max: Math.round(h * 16 / 9) }; }
 
   let display, mic;
+  let withAudio = ui.sysAudio.checked;
   const ask = () => navigator.mediaDevices.getDisplayMedia({
-    video, audio: ui.sysAudio.checked ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
-    systemAudio: ui.sysAudio.checked ? 'include' : 'exclude', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
+    video, audio: withAudio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
+    systemAudio: withAudio ? 'include' : 'exclude', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
   });
   try {
     try { display = await ask(); }
     catch (e) {
       // 桌面版：已经选好了录制对象，系统偶发拒绝（Invalid capture constraints 等），用同一个对象自动再试一次
       if (e.name === 'NotAllowedError' || !(await window.desktop?.retryCapture?.().catch(() => false))) throw e;
+      // 系统声音打不开（没有播放设备、声卡被独占等）：不让整次录制失败，去掉系统声音再试
+      const audioFailed = withAudio && /audio/i.test(e.message);
+      if (audioFailed) withAudio = false;
       await sleep(300);
       display = await ask();
+      if (audioFailed) toast('系统声音打不开（' + e.message + '），本次只录画面和麦克风', true);
     }
   } catch (e) {
     // 用户取消不提示；其它失败要说出来，不能没反应
@@ -171,7 +176,7 @@ async function startRecordingInner() {
     await vTrack.applyConstraints({ height: { max: h }, width: { max: Math.round(h * 16 / 9) }, frameRate: { ideal: fps, max: fps } }).catch(() => {});
   }
   const sysTrack = display.getAudioTracks()[0];
-  if (ui.sysAudio.checked && !sysTrack) toast('没有拿到系统声音：选择共享时请勾选「共享音频」', true);
+  if (withAudio && !sysTrack) toast('没有拿到系统声音：选择共享时请勾选「共享音频」', true);
 
   // 混音：系统声音 + 麦克风 → 一条音轨
   const ctx = new AudioContext();
