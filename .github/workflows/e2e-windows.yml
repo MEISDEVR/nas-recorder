@@ -1,0 +1,36 @@
+name: E2E Windows
+
+on:
+  push:
+    branches: ['ci/**']
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx electron-builder --win dir --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - run: npm i --no-save puppeteer-core@23
+      - name: Run screen
+        run: node test/e2e.js screen
+        env:
+          APP_EXE: ${{ github.workspace }}\dist\win-unpacked\NAS Recorder.exe
+        continue-on-error: true
+      - name: Run region
+        run: node test/e2e.js region
+        env:
+          APP_EXE: ${{ github.workspace }}\dist\win-unpacked\NAS Recorder.exe
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-out
+          path: e2e-out
