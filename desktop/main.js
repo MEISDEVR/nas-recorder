@@ -110,7 +110,7 @@ async function createWindow() {
         chosen = sources.find(s => s.id.startsWith('screen') && s.display_id === String(cur.id)) || sources.find(s => s.id.startsWith('screen'));
       }
       if (chosen) {
-        send('source-chosen', chosen.name, chosen.id.startsWith('screen') ? 'screen' : 'window');
+        if (!pendingRegion) send('source-chosen', chosen.name, chosen.id.startsWith('screen') ? 'screen' : 'window');
       } else {
         const list = sources
           .filter(s => !isOwn(s))
@@ -204,7 +204,7 @@ async function pickRegion(sources) {
   if (rect.window) {
     // 优先直接录这个窗口：窗口移动、被别的窗口挡住都照样录。找不到对应的录制源时退回按窗口位置框选
     const ws = sources.find(s => s.id.startsWith('window:') && s.id.split(':')[1] === rect.window);
-    if (ws) { pendingWindow = rect.window; send('source-chosen', ws.name || rect.title, 'window'); return ws; }
+    if (ws) { pendingWindow = rect.window; return ws; }
   }
   if (!rect.full && rect.abs) {
     // 屏幕坐标 → 相对整块屏幕的比例；渲染进程按实际画面分辨率换算，不受缩放和清晰度设置影响
@@ -284,6 +284,18 @@ function updateThumbar(elapsedText = '') {
 const send = (ch, ...a) => win && !win.isDestroyed() && win.webContents.send(ch, ...a);
 
 // ---------- IPC ----------
+// ---------- 诊断日志（userData/logs/nas-recorder.log，超过 1 MB 轮换一次） ----------
+const LOG_FILE = path.join(app.getPath('userData'), 'logs', 'nas-recorder.log');
+function diagLog(line) {
+  try {
+    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+    try { if (fs.statSync(LOG_FILE).size > 1 << 20) fs.renameSync(LOG_FILE, LOG_FILE + '.old'); } catch {}
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch {}
+}
+ipcMain.on('diag:log', (_e, line) => diagLog(line));
+ipcMain.handle('diag:open', () => { diagLog(new Date().toISOString() + ' log opened v' + app.getVersion()); shell.showItemInFolder(LOG_FILE); });
+
 // 选好了录制源但 getDisplayMedia 仍然失败（偶发）：渲染进程请求用同一个源重试一次。没有选过（用户取消）则返回 false
 let lastChoice = null, retryChoice = null;
 ipcMain.handle('capture:retry', () => {
@@ -381,6 +393,7 @@ function updateBar(state, text, extra) {
 // ---------- 生命周期 ----------
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 app.whenReady().then(async () => {
+  diagLog(`${new Date().toISOString()} app start v${app.getVersion()} ${process.platform} ${require('os').release()} displays=${JSON.stringify(screen.getAllDisplays().map(d => ({ b: d.bounds, s: d.scaleFactor })))}`);
   await createWindow();
   // 全局快捷键：窗口最小化时也能控制
   globalShortcut.register('CommandOrControl+Shift+R', () => send('hotkey', 'toggle'));

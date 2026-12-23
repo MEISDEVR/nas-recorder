@@ -156,6 +156,7 @@ async function startRecordingInner() {
       if (audioFailed) toast('系统声音打不开（' + e.message + '），本次只录画面和麦克风', true);
     }
   } catch (e) {
+    diag('getDisplayMedia failed', e.name + ' ' + e.message);
     // 用户取消不提示；其它失败要说出来，不能没反应
     const cancelled = e.name === 'NotAllowedError' || (e.name === 'AbortError' && window.desktop && !/constraint/i.test(e.message));
     if (!cancelled) toast('无法开始录屏：' + e.message + '，请再试一次', true);
@@ -210,11 +211,12 @@ async function startRecordingInner() {
     started: 0, pausedAt: 0, pausedTotal: 0, timerId: 0, ended: false,
   };
   // 录制对象没了（窗口被关闭、显示器断开、系统收回权限）就结束并保存，并说明原因
-  display.getVideoTracks()[0].addEventListener('ended', () => { if (rec && !rec.ended) toast(rec.mr ? '录制对象已关闭或不可用，已自动结束并保存' : '录制对象已关闭或不可用，本次没有开始', true); stopRecording(); });
+  display.getVideoTracks()[0].addEventListener('ended', () => { diag('source ended', '');  if (rec && !rec.ended) toast(rec.mr ? '录制对象已关闭或不可用，已自动结束并保存' : '录制对象已关闭或不可用，本次没有开始', true); stopRecording(); });
 
-  try {
-    rec.session = await api('/api/recordings', { method: 'POST', body: JSON.stringify({ title: ui.title.value, ext: fmt.ext, mime: fmt.mime, width: settings.width, height: settings.height }) });
-  } catch (e) { cleanup(); setState('idle', '待机'); return toast('连接 NAS 失败：' + e.message, true); }
+  diag('capture', JSON.stringify({ video: settings, region, audio: tracks.length - 1, fmt: fmt.mime }));
+  // 倒计时的同时先试录一下：有的电脑上编码器起不来，MediaRecorder 一开始就报错停止，录出 0 KB。
+  // 试录失败就自动换下一种格式
+  const probe = pickWorkingFormat(stream, fmt, vbps);
 
   if (ui.countOn.checked) {
     setState('countdown', '准备');
@@ -226,11 +228,23 @@ async function startRecordingInner() {
     if (!rec || rec.ended) return;
   }
 
-  const mr = new MediaRecorder(stream, { mimeType: fmt.mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 192000, videoKeyFrameIntervalDuration: 2000 });
+  const useFmt = await probe;
+  if (!rec || rec.ended) return;
+  if (!useFmt) { cleanup(); setState('idle', '待机'); return toast('这台电脑上的视频编码器启动失败，没法录制。请把日志发给开发者（设置里「打开日志」）', true); }
+  if (useFmt !== fmt) toast(`${fmt.ext.toUpperCase()} 编码在这台电脑上启动失败，本次改用 ${useFmt.ext.toUpperCase()}`, true);
+  rec.fmt = useFmt;
+  try {
+    rec.session = await api('/api/recordings', { method: 'POST', body: JSON.stringify({ title: ui.title.value, ext: useFmt.ext, mime: useFmt.mime, width: settings.width, height: settings.height }) });
+  } catch (e) { cleanup(); setState('idle', '待机'); return toast('保存位置写不进去：' + e.message, true); }
+  if (!rec || rec.ended) { const s = rec?.session; if (s) api(`/api/sessions/${s.id}/finish`, { method: 'POST', body: '{}' }).then(() => api(`/api/recordings/${encodeURIComponent(s.file)}`, { method: 'DELETE' })).catch(() => {}); return; }
+
+  const mr = new MediaRecorder(stream, { mimeType: useFmt.mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 192000, videoKeyFrameIntervalDuration: 2000 });
   rec.mr = mr;
-  mr.ondataavailable = e => { if (e.data && e.data.size) { rec.queue.push(e.data); pump(); } };
-  mr.onstop = () => finish();
-  mr.onerror = e => { console.error(e); toast('录制出错，已保存到出错前：' + (e.error?.message || e.error?.name || '未知错误'), true); };
+  let chunks = 0;
+  mr.ondataavailable = e => { if (++chunks <= 3) diag('chunk', e.data?.size); if (e.data && e.data.size) { rec.queue.push(e.data); pump(); } };
+  mr.onstart = () => diag('recorder start', useFmt.mime);
+  mr.onstop = () => { diag('recorder stop', 'chunks=' + chunks); finish(); };
+  mr.onerror = e => { diag('recorder error', (e.error?.name || '') + ' ' + (e.error?.message || '')); toast('录制出错，已保存到出错前：' + (e.error?.message || e.error?.name || '未知错误'), true); };
   mr.start(2000); // 每 2 秒切一段，边录边传，浏览器崩了也只丢最后两秒
   rec.started = performance.now();
   rec.timerId = setInterval(updateTimer, 250);
@@ -240,6 +254,38 @@ async function startRecordingInner() {
   setTimeout(() => uploadThumb(rec), 1200);
   ui.pauseBtn.classList.remove('toggled'); ui.micBtn.classList.remove('toggled');
   updateSync();
+}
+
+// 诊断日志：桌面版写到本机日志文件，出问题时可以发给开发者
+function diag(what, detail) {
+  const line = `${new Date().toISOString()} ${what} ${detail ?? ''}`;
+  console.log(line);
+  window.desktop?.log?.(line);
+}
+
+// 用同一条流试录最多 2.5 秒，第一段数据出来且没报错就算可用；按 首选 → 其它支持的格式 依次试
+async function pickWorkingFormat(stream, first, vbps) {
+  const order = [first, ...supported.filter(f => f !== first)];
+  for (const f of order) {
+    const ok = await new Promise(resolve => {
+      let mr, done = false;
+      const end = v => { if (done) return; done = true; clearTimeout(t); try { mr && mr.state !== 'inactive' && mr.stop(); } catch {} resolve(v); };
+      // 有数据，或启动后撑过 1.5 秒没报错，都算可用（MP4 要等到第一个关键帧才出数据）
+      let t = setTimeout(() => end(false), 2500);
+      try {
+        mr = new MediaRecorder(stream, { mimeType: f.mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 192000 });
+        mr.ondataavailable = e => { if (e.data?.size) end(true); };
+        mr.onstart = () => { clearTimeout(t); t = setTimeout(() => end(mr.state === 'recording'), 1500); };
+        mr.onerror = e => { diag('probe error', f.mime + ' ' + (e.error?.name || '') + ' ' + (e.error?.message || '')); end(false); };
+        mr.onstop = () => end(false);
+        mr.start(300);
+      } catch (e) { diag('probe throw', f.mime + ' ' + e.message); end(false); }
+    });
+    diag('probe', f.mime + ' ' + (ok ? 'ok' : 'FAILED'));
+    if (ok) return f;
+    if (!rec || rec.ended) return null;
+  }
+  return null;
 }
 
 // ---------- 框选区域：把整屏画面裁成选中的矩形 ----------
@@ -380,6 +426,7 @@ function updateSync() {
 
 async function finish() {
   const r = rec;
+  if (!r) return;
   if (r.queue.length || r.uploading) await new Promise(ok => { r.onDrained = ok; pump(); });
   try {
     await api(`/api/sessions/${r.session.id}/finish`, { method: 'POST', body: JSON.stringify({ duration: Math.round(r.duration) }) });
@@ -574,6 +621,7 @@ async function initDesktop() {
   barOn.onchange = () => d.setConfig({ floatingBar: barOn.checked });
   d.onSourceChosen((name, type) => toast(type === 'screen' ? '录制整个屏幕' : '录制窗口：' + (name.length > 28 ? name.slice(0, 28) + '…' : name)));
   dirPath.onclick = () => d.openDir();
+  $('#openLog').onclick = () => d.openLog();
   $('#dirChange').onclick = async () => { const p = await d.chooseDir(); if (p) { showDir(p); toast('保存位置已更改'); loadLibrary(); } };
   $('#sysNote').textContent = d.platform === 'win32'
     ? '系统声音会录下电脑正在播放的所有声音。录网页教程时建议关掉音乐等其他声音。'
