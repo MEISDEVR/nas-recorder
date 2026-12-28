@@ -75,6 +75,34 @@ async function finalize(file, durationMs) {
   }
 }
 
+// WebM 转 MP4（H.264 + AAC，剪映、Premiere、手机相册都能直接用）。成功后删掉 WebM，返回新文件名
+let convertWebm = process.env.CONVERT_WEBM === '1';
+const converting = new Set();
+async function toMp4(file) {
+  if (!hasFfmpeg || path.extname(file).toLowerCase() !== '.webm' || converting.has(file)) return file;
+  converting.add(file);
+  const base = file.replace(/\.webm$/i, '');
+  let out = base + '.mp4';
+  for (let i = 2; fs.existsSync(path.join(DATA_DIR, out)); i++) out = `${base}-${i}.mp4`;
+  const tmp = path.join(DATA_DIR, '.tmp_' + out);
+  try {
+    await run(FFMPEG, ['-y', '-v', 'error', '-i', path.join(DATA_DIR, file),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-fps_mode', 'passthrough',
+      '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tmp]);
+    await fsp.rename(tmp, path.join(DATA_DIR, out));
+    // 标题、时长、封面跟着走
+    try { await fsp.rename(metaPath(file), metaPath(out)); } catch {}
+    try { await fsp.rename(path.join(DATA_DIR, '.thumbs', file + '.jpg'), path.join(DATA_DIR, '.thumbs', out + '.jpg')); } catch {}
+    await fsp.rm(path.join(DATA_DIR, file), { force: true });
+    return out;
+  } catch (e) {
+    console.warn('[mp4] 转换失败:', e.message.trim());
+    fsp.rm(tmp, { force: true }).catch(() => {});
+    throw new Error('转 MP4 失败：' + e.message.trim().split('\n').pop());
+  } finally { converting.delete(file); }
+}
+
 // ---------- 自签证书 ----------
 function ensureCert() {
   const key = path.join(CERT_DIR, 'key.pem'), crt = path.join(CERT_DIR, 'cert.pem');
@@ -122,7 +150,7 @@ async function handle(req, res) {
         const m = await readMeta(f);
         return {
           file: f, title: m.title || f.replace(/\.[^.]+$/, ''), size: st.size, createdAt: m.createdAt || st.mtimeMs,
-          duration: m.duration || 0, width: m.width, height: m.height, recording: busy.has(f),
+          duration: m.duration || 0, width: m.width, height: m.height, recording: busy.has(f), converting: converting.has(f),
           thumb: fs.existsSync(path.join(DATA_DIR, '.thumbs', f + '.jpg')) ? `/thumbs/${encodeURIComponent(f)}.jpg` : null,
         };
       }));
@@ -184,7 +212,18 @@ async function handle(req, res) {
       meta.duration = +body.duration || 0;
       await writeMeta(s.file, meta);
       await finalize(s.file, meta.duration);
-      return send(res, 200, { ok: true, file: s.file });
+      let file = s.file, convertError = null;
+      if (convertWebm && body.convert !== false) { try { file = await toMp4(file); } catch (e) { convertError = e.message; } }
+      return send(res, 200, { ok: true, file, convertError });
+    }
+
+    // 已有的 WebM 转成 MP4
+    if (req.method === 'POST' && (m = p.match(/^\/api\/recordings\/([^/]+)\/mp4$/)) && isSafeFile(m[1])) {
+      if (!fs.existsSync(path.join(DATA_DIR, m[1]))) return send(res, 404, { error: 'not found' });
+      if (!hasFfmpeg) return send(res, 501, { error: '没有 ffmpeg，无法转换' });
+      if ([...sessions.values()].some(s => s.file === m[1])) return send(res, 409, { error: '正在录制，结束后再转换' });
+      try { return send(res, 200, { ok: true, file: await toMp4(m[1]) }); }
+      catch (e) { return send(res, 500, { error: e.message }); }
     }
 
     // 重命名 / 删除
@@ -197,7 +236,7 @@ async function handle(req, res) {
         return send(res, 200, { ok: true });
       }
       if (req.method === 'DELETE') {
-        if ([...sessions.values()].some(s => s.file === file)) return send(res, 409, { error: '正在录制，结束后再删除' });
+        if (converting.has(file) || [...sessions.values()].some(s => s.file === file)) return send(res, 409, { error: '正在录制，结束后再删除' });
         await fsp.rm(full, { force: true });
         await fsp.rm(metaPath(file), { force: true });
         await fsp.rm(path.join(DATA_DIR, '.thumbs', file + '.jpg'), { force: true });
@@ -271,7 +310,8 @@ function startLocal(port = 0) {
   });
 }
 
-module.exports = { startLocal, setDataDir, getDataDir, isBusy, hasFfmpeg };
+const setConvertWebm = v => { convertWebm = !!v; };
+module.exports = { startLocal, setDataDir, getDataDir, isBusy, hasFfmpeg, setConvertWebm };
 
 if (require.main === module) {
   fs.mkdirSync(DATA_DIR, { recursive: true });

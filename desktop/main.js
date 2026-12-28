@@ -12,6 +12,8 @@ try {
 } catch {}
 
 const server = require('../server.js');
+// 桌面版：录出来是 WebM（MP4 编码器在这台电脑上起不来时）就自动转成 MP4
+server.setConvertWebm(true);
 const { listWindows, windowRect } = require('./winlist.js');
 
 if (!app.requestSingleInstanceLock()) app.quit();

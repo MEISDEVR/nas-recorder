@@ -271,11 +271,11 @@ async function pickWorkingFormat(stream, first, vbps) {
       let mr, done = false;
       const end = v => { if (done) return; done = true; clearTimeout(t); try { mr && mr.state !== 'inactive' && mr.stop(); } catch {} resolve(v); };
       // 有数据，或启动后撑过 1.5 秒没报错，都算可用（MP4 要等到第一个关键帧才出数据）
-      let t = setTimeout(() => end(false), 2500);
+      let t = setTimeout(() => end(false), 5000); // 硬件编码器第一次启动可能要好几秒
       try {
         mr = new MediaRecorder(stream, { mimeType: f.mime, videoBitsPerSecond: vbps, audioBitsPerSecond: 192000 });
         mr.ondataavailable = e => { if (e.data?.size) end(true); };
-        mr.onstart = () => { clearTimeout(t); t = setTimeout(() => end(mr.state === 'recording'), 1500); };
+        mr.onstart = () => { clearTimeout(t); t = setTimeout(() => end(mr.state === 'recording'), 1200); };
         mr.onerror = e => { diag('probe error', f.mime + ' ' + (e.error?.name || '') + ' ' + (e.error?.message || '')); end(false); };
         mr.onstop = () => end(false);
         mr.start(300);
@@ -429,8 +429,11 @@ async function finish() {
   if (!r) return;
   if (r.queue.length || r.uploading) await new Promise(ok => { r.onDrained = ok; pump(); });
   try {
-    await api(`/api/sessions/${r.session.id}/finish`, { method: 'POST', body: JSON.stringify({ duration: Math.round(r.duration) }) });
-    toast(window.desktop ? '已保存' : '已保存到 NAS');
+    const toMp4 = window.desktop && r.fmt.ext === 'webm';
+    if (toMp4) setState('saving', '转成 MP4…');
+    const j = await api(`/api/sessions/${r.session.id}/finish`, { method: 'POST', body: JSON.stringify({ duration: Math.round(r.duration) }) });
+    if (j.convertError) toast('已保存为 WebM，' + j.convertError, true);
+    else toast(window.desktop ? (toMp4 ? '已保存（已转成 MP4）' : '已保存') : '已保存到 NAS');
   } catch (e) { toast('保存失败：' + e.message, true); }
   cleanup(); setState('idle', '待机'); ui.title.value = '';
   loadLibrary();
@@ -451,11 +454,11 @@ function cleanup() {
 }
 
 // ---------- 录像库 ----------
-let items = [];
+let items = [], libFfmpeg = false;
 async function loadLibrary() {
   try {
     const j = await api('/api/recordings');
-    items = j.items;
+    items = j.items; libFfmpeg = !!j.ffmpeg;
     ui.pill.className = 'pill ok'; ui.pill.lastElementChild.textContent = window.desktop ? '就绪' : 'NAS 已连接';
     if (!window.desktop && (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia)) {
       const url = `https://${location.hostname}:${j.httpsPort}`;
@@ -498,6 +501,7 @@ function renderLibrary() {
         </div>
         <div class="card-acts">
           <a href="${src}?download" title="下载" download>${ICON.dl}</a>
+          ${/\.webm$/i.test(i.file) && libFfmpeg && !i.recording ? `<button data-act="mp4" class="mp4" title="转成 MP4"${i.converting ? ' disabled' : ''}>${i.converting ? '转换中' : 'MP4'}</button>` : ''}
           ${window.desktop ? `<button data-act="reveal" title="在文件夹中显示">${ICON.folder}</button>` : ''}
           <button data-act="rename" title="重命名">${ICON.edit}</button>
           <button data-act="del" class="danger" title="删除">${ICON.del}</button>
@@ -514,6 +518,12 @@ async function libAction(e) {
   const act = btn.dataset.act;
   if (act === 'play') openPlayer(item);
   if (act === 'reveal') window.desktop?.showFile(file);
+  if (act === 'mp4') {
+    btn.disabled = true; btn.textContent = '转换中';
+    toast('正在转成 MP4，视频越长越久…');
+    try { await api(`/api/recordings/${encodeURIComponent(file)}/mp4`, { method: 'POST', body: '{}' }); toast('已转成 MP4'); }
+    finally { loadLibrary(); }
+  }
   if (act === 'rename') {
     const t = await askText('重命名', item.title);
     if (t && t.trim()) { await api(`/api/recordings/${encodeURIComponent(file)}`, { method: 'PATCH', body: JSON.stringify({ title: t }) }); loadLibrary(); }
