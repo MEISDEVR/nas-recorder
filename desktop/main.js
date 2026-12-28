@@ -31,6 +31,8 @@ const config = Object.assign(
 const saveConfig = () => { try { fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true }); fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); } catch {} };
 
 let win = null;
+// 主窗口还在（没被关闭销毁）。窗口关掉后再碰它会抛 "Object has been destroyed"
+const alive = () => !!win && !win.isDestroyed();
 let recState = 'idle', minimizedForRec = false;
 const icon = name => nativeImage.createFromPath(path.join(__dirname, 'icons', name));
 
@@ -53,6 +55,13 @@ async function createWindow() {
   });
   Menu.setApplicationMenu(null);
   win.once('ready-to-show', () => win.show());
+  // 主窗口关掉就整个退出：悬浮条、录制框这些隐藏窗口还在的话，程序会留在后台，
+  // 再次打开时去操作已经销毁的主窗口就会弹 "Object has been destroyed" 报错
+  win.on('closed', () => {
+    win = null;
+    for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
+    app.quit();
+  });
   win.loadURL(`http://127.0.0.1:${port}/`);
 
   // 权限白名单：只允许本软件自己的页面使用 麦克风/屏幕录制/复制链接，其它一律拒绝
@@ -187,7 +196,7 @@ function windowsOn(b) {
 async function pickRegion(sources) {
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   // 主窗口挡在前面时先藏起来，框选完再说
-  const wasVisible = win && win.isVisible() && !win.isMinimized();
+  const wasVisible = alive() && win.isVisible() && !win.isMinimized();
   if (wasVisible) win.minimize();
   if (wasVisible) await new Promise(r => setTimeout(r, 250));
   const rect = await selectRegion(display);
@@ -199,7 +208,7 @@ async function pickRegion(sources) {
     try { sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } }); } catch {}
     src = findScreen();
   }
-  if (!rect || !src) { if (wasVisible) { win.restore(); win.focus(); } return null; }
+  if (!rect || !src) { if (wasVisible && alive()) { win.restore(); win.focus(); } return null; }
   captureDisplay = display;
   if (rect.window) {
     // 优先直接录这个窗口：窗口移动、被别的窗口挡住都照样录。找不到对应的录制源时退回按窗口位置框选
@@ -263,6 +272,7 @@ function askRenderer(channel, payload) {
   return new Promise(resolve => {
     const onReply = (_e, rid, value) => { if (rid !== id) return; ipcMain.removeListener(channel + ':reply', onReply); resolve(value); };
     ipcMain.on(channel + ':reply', onReply);
+    if (!alive()) { ipcMain.removeListener(channel + ':reply', onReply); return resolve(null); }
     win.webContents.send(channel, id, payload);
   });
 }
@@ -336,14 +346,14 @@ ipcMain.on('rec:state', (_e, state, elapsedText, extra) => {
   const changed = state !== recState;
   recState = state;
   // 录制结束，或为录制最小化了却没开始成功（出错时要让人看到提示）：把主窗口还原
-  if (state === 'idle' && (changed || minimizedForRec) && win && win.isMinimized()) { win.restore(); win.focus(); }
+  if (state === 'idle' && (changed || minimizedForRec) && alive() && win.isMinimized()) { win.restore(); win.focus(); }
   if (state === 'idle') minimizedForRec = false;
   updateThumbar(elapsedText);
   updateBar(state, elapsedText, extra || {});
 });
 // 悬浮条上的按钮 → 交给主界面执行
 ipcMain.on('bar:action', (_e, action) => {
-  if (action === 'open') { if (win) { win.restore(); win.focus(); } return; }
+  if (action === 'open') { if (alive()) { win.restore(); win.focus(); } return; }
   if (['toggle', 'pause', 'mic'].includes(action)) send('hotkey', action);
 });
 
@@ -391,7 +401,10 @@ function updateBar(state, text, extra) {
 }
 
 // ---------- 生命周期 ----------
-app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+app.on('second-instance', () => {
+  if (alive()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+  else if (app.isReady()) createWindow().catch(e => diagLog('reopen failed ' + e.message));
+});
 app.whenReady().then(async () => {
   diagLog(`${new Date().toISOString()} app start v${app.getVersion()} ${process.platform} ${require('os').release()} displays=${JSON.stringify(screen.getAllDisplays().map(d => ({ b: d.bounds, s: d.scaleFactor })))}`);
   await createWindow();
